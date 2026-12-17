@@ -44,6 +44,7 @@ body{background:var(--bg);color:var(--ink);font-family:var(--font-ui);overflow:h
 input,textarea{-webkit-user-select:text;user-select:text}
 button{font-family:inherit}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+[hidden]{display:none !important}
 
 .bar{display:flex;align-items:center;gap:8px;flex:none;z-index:5;background:var(--chrome);border-bottom:1px solid var(--line);
   padding:calc(8px + env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left))}
@@ -139,12 +140,15 @@ body.selecting .dock{display:none}
 
 .capture-sheet{width:min(920px,100%)}
 .cap-stage{display:flex;justify-content:center;background:var(--bg);border-radius:12px;padding:10px}
-.cap-wrap{position:relative;display:inline-block;max-width:100%;line-height:0}
+.cap-wrap{position:relative;display:inline-block;max-width:100%;line-height:0;touch-action:none;-webkit-user-select:none;user-select:none;cursor:crosshair}
 .cap-wrap img{display:block;max-width:100%;max-height:56vh;border-radius:6px}
 .box{position:absolute;border:3px solid #FFFFFF;outline:3px solid var(--accent);border-radius:4px;cursor:pointer;background:rgba(47,107,79,.14);padding:0}
 .box.off{outline-color:var(--danger);outline-style:dashed;background:rgba(0,0,0,.35)}
 .box b{position:absolute;left:-3px;top:-3px;background:var(--accent);color:var(--accent-ink);font:700 12px/1 var(--font-ui);padding:4px 6px;border-radius:0 0 6px 0}
 .box.off b{background:var(--danger);color:#fff}
+.box.drawing{outline-style:solid;background:rgba(47,107,79,.25);pointer-events:none;transform:none}
+.box.manual{outline-color:#1F4FBF}
+.box.manual b{background:#1F4FBF;color:#fff}
 .cap-foot{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 
 .drawer ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
@@ -260,7 +264,7 @@ body.selecting .dock{display:none}
 <div class="modal" id="capture" hidden>
   <div class="sheet capture-sheet" role="dialog" aria-modal="true" aria-labelledby="capTitle">
     <div><h2 id="capTitle">Erkannte Zettel</h2><p id="capInfo"></p></div>
-    <div class="cap-stage"><div class="cap-wrap" id="capWrap"><img id="capImg" alt="Aufgenommenes Foto"><div id="capBoxes"></div></div></div>
+    <div class="cap-stage"><div class="cap-wrap" id="capWrap"><img id="capImg" alt="Aufgenommenes Foto" draggable="false"><div id="capBoxes"></div></div></div>
     <div class="cap-foot">
       <label class="check" id="ocrLabel" hidden><input type="checkbox" id="ocrToggle" checked> Handschrift in Text umwandeln (auf dem Gerät)</label>
       <div class="spacer"></div>
@@ -339,7 +343,7 @@ const boardEl = $('#board'), world = $('#world');
 
 /* ---------- data ---------- */
 /* ---------- Anleitungs-Board ---------- */
-const GUIDE_V = 4;   // erhöhen, wenn sich die Anleitung ändert: bestehende Installationen bekommen sie dann neu
+const GUIDE_V = 5;   // erhöhen, wenn sich die Anleitung ändert: bestehende Installationen bekommen sie dann neu
 function guideNotes() {
   const N = (x, y, c, t, o = {}) => ({id: uid(), x, y, c, t, ink: o.ink || [], ...(o.w ? {w: o.w} : {}), ...(o.h ? {h: o.h} : {})});
   const H = (i, c, t) => N(i * 230, 170, c, t, {w: 200, h: 90});           // Spaltenüberschrift
@@ -393,6 +397,7 @@ function guideNotes() {
       'Jeder Zettel wird einzeln übernommen',
       'Rechteckige und schräge Zettel werden erkannt und gerade ausgeschnitten',
       'Auch überlappende oder aneinanderstoßende Zettel werden getrennt',
+      'Fehlt einer? In der Vorschau mit dem Finger einen Rahmen ziehen',
       'In der Vorschau einen Rahmen antippen, um ihn auszulassen',
       'Tipp: kräftige Farben auf hellem, ruhigem Untergrund',
     ]),
@@ -1038,7 +1043,7 @@ $('#newBoard').onclick = () => {
 /* ---------- capture: find sticky notes in a photo ---------- */
 function hueDiff(a, b) { const d = Math.abs(a - b) % 360; return Math.min(d, 360 - d); }
 /* DETECT-HELPERS */
-const DET = {maxSide: 1000, grad: 140, hueTol: 10, satTol: 0.2, fill: 0.9, minA: 0.0008, seamT: 50, seamFrac: 0.45};
+const DET = {maxSide: 1000, grad: 140, hueTol: 10, satTol: 0.2, fill: 0.9, minA: 0.0008, seamT: 50, seamFrac: 0.45, paleGrad: 280};
 /* Kleinstes umschließendes Rechteck über Randpunkte (x,y,x,y,…); Winkel −45° … +45° */
 function minRect(pts) {
   let best = null;
@@ -1151,7 +1156,7 @@ function findSeam(r, gx, gy, W, H) {
         let g = 0;
         for (const dt of [-1, 0, 1]) { const k = Math.round(y + ey * dt) * W + Math.round(x + ex * dt); const v = gx[k] * ex + gy[k] * ey; if (Math.abs(v) > Math.abs(g)) g = v; }
         total++;
-        const sg = g > DET.seamT ? 1 : g < -DET.seamT ? -1 : 0;
+        const sg = Math.abs(g) > DET.seamT ? 1 : 0;   // Schattenlinie: hell-dunkel-hell, daher ohne Vorzeichen
         if (sg > 0) pos++; else if (sg < 0) neg++;
         if (sg !== 0 && (sg === sign || run === 0)) { run++; sign = sg; } else { run = sg ? 1 : 0; sign = sg; }
         if (run > bestRun) bestRun = run;
@@ -1160,7 +1165,7 @@ function findSeam(r, gx, gy, W, H) {
       const frac = total ? Math.max(pos, neg) / total : 0, cont = total ? bestRun / total : 0;
       // beide Teile müssen selbst wie Zettel aussehen (nicht zu schmal)
       const l1 = len / 2 + t, l2 = len / 2 - t, okShape = Math.max(wid / l1, l1 / wid) <= 2.2 && Math.max(wid / l2, l2 / wid) <= 2.2;
-      if (okShape && frac >= DET.seamFrac && cont >= 0.4 && (!best || frac > best.frac)) best = {frac, axis, t, len, wid, ex, ey};
+      if (okShape && frac >= DET.seamFrac + 0.1 && cont >= 0.5 && (!best || frac > best.frac)) best = {frac, axis, t, len, wid, ex, ey};
     }
   }
   if (!best) return null;
@@ -1200,6 +1205,49 @@ function findStep(r, mask, W, H) {
   const mk = (l, off) => ({a: r.a, cx: r.cx + ex * off, cy: r.cy + ey * off, w: axis ? r.w : l, h: axis ? l : r.h});
   return [mk(len / 2 + t, (t - len / 2) / 2), mk(len / 2 - t, (t + len / 2) / 2)];
 }
+/* Pinnwand finden: die größte zusammenhängende, gleichfarbige Fläche (z. B. blauer Filz).
+   Geprüft werden die häufigsten Farben in der Bildmitte; Zettel ergeben viele kleine Flächen, die Wand eine große. */
+function findBoards(px, W, H) {
+  const N = W * H, bins = new Map(), y0 = Math.round(H * 0.15), y1 = H * 0.85, x0 = Math.round(W * 0.15), x1 = W * 0.85;
+  for (let y = y0; y < y1; y += 2) for (let x = x0; x < x1; x += 2) {
+    const j = (y * W + x) * 4, k = ((px[j] >> 5) << 6) | ((px[j + 1] >> 5) << 3) | (px[j + 2] >> 5);
+    let e = bins.get(k); if (!e) bins.set(k, e = [0, 0, 0, 0]); e[0]++; e[1] += px[j]; e[2] += px[j + 1]; e[3] += px[j + 2];
+  }
+  const tops = [...bins.values()].sort((a, b) => b[0] - a[0]).slice(0, 6);
+  const lab = new Int32Array(N), stack = new Int32Array(N);
+  let best = null;
+  for (const e of tops) {
+    const R = e[1] / e[0], G = e[2] / e[0], B = e[3] / e[0], S = R + G + B + 1, cr = R / S, cg = G / S, lum0 = 0.299 * R + 0.587 * G + 0.114 * B;
+    const raw = new Uint8Array(N);
+    for (let i = 0, j = 0; i < N; i++, j += 4) {
+      const r = px[j], g = px[j + 1], b = px[j + 2], s = r + g + b + 1, l = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (Math.hypot(r / s - cr, g / s - cg) < 0.06 && l > lum0 * 0.45 && l < lum0 * 1.9 + 10) raw[i] = 1;
+    }
+    const mask = new Uint8Array(N);                                 // Rauschen im Filz glätten
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+      const i = y * W + x;
+      if (raw[i - W - 1] + raw[i - W] + raw[i - W + 1] + raw[i - 1] + raw[i] + raw[i + 1] + raw[i + W - 1] + raw[i + W] + raw[i + W + 1] >= 5) mask[i] = 1;
+    }
+    lab.fill(0);
+    const rects = []; let total = 0, id = 0;
+    for (let s0 = 0; s0 < N; s0++) {
+      if (!mask[s0] || lab[s0]) continue;
+      id++; let sp = 0; stack[sp++] = s0; lab[s0] = id; const pxs = [];
+      while (sp) {
+        const i = stack[--sp], x = i % W, y = (i / W) | 0; pxs.push(i);
+        for (const k of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, y > 0 ? i - W : -1, y < H - 1 ? i + W : -1])
+          if (k >= 0 && mask[k] && !lab[k]) { lab[k] = id; stack[sp++] = k; }
+      }
+      if (pxs.length < N * 0.03) continue;                         // auch angeschnittene Nachbarwände
+      const sh = regionShape(pxs, W);
+      if (sh.fill < 0.6) continue;                                  // keine Wand, sondern z. B. Muster
+      rects.push(sh.r); total += pxs.length;
+    }
+    if (rects.length && (!best || total > best.total)) best = {mask, rects, lum: lum0, total, cr, cg};
+  }
+  // Eine Wand muss deutlich größer sein als ein einzelner Zettel
+  return best && best.total > N * 0.12 ? best : null;
+}
 /* END-DETECT-HELPERS */
 function detect(img) {
   const W0 = img.naturalWidth, H0 = img.naturalHeight, sc = Math.min(1, DET.maxSide / Math.max(W0, H0));
@@ -1216,6 +1264,10 @@ function detect(img) {
       h *= 60; if (h < 0) h += 360; hue[i] = h; sat[i] = ch / mx; val[i] = mx / 255; cand[i] = 1;
     }
   }
+  const boards = findBoards(px, W, H);
+  const insideR = (r, x, y, grow) => { const c = Math.cos(r.a), s = Math.sin(r.a), dx = x - r.cx, dy = y - r.cy;
+    return Math.abs(dx * c + dy * s) <= r.w / 2 * grow && Math.abs(-dx * s + dy * c) <= r.h / 2 * grow; };
+  const onBoard = (x, y, grow) => !boards || boards.rects.some(r => insideR(r, x, y, grow));
   // Helligkeitskanten (Sobel)
   const gx = new Float32Array(N), gy = new Float32Array(N);
   for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
@@ -1225,8 +1277,9 @@ function detect(img) {
   }
   const minA = Math.max(100, N * DET.minA), maxA = N * 0.25;
   // Zusammenhängende Flächen gleicher Farbe → Rechtecke (überlappende, versetzte Zettel per Wasserscheide getrennt)
+  const rgbDist = (a, b) => { const p = a * 4, q = b * 4; return Math.abs(px[p] - px[q]) + Math.abs(px[p + 1] - px[q + 1]) + Math.abs(px[p + 2] - px[q + 2]); };
   const lab = new Int32Array(N), stack = new Int32Array(N);
-  function segment(mask, split) {
+  function segment(mask, split, pale) {
     lab.fill(0);
     const rects = [];
     let id = 0;
@@ -1243,12 +1296,20 @@ function detect(img) {
         // Bezugsfarbe aus den ersten Pixeln, danach eingefroren: verhindert, dass die Fläche über Übergänge in Rahmen oder Holz „wegdriftet“
         if (cp.px.length <= 400 && (cp.px.length & 31) === 1) { mh = Math.atan2(cp.sn, cp.cs) * 180 / Math.PI; if (mh < 0) mh += 360; ms = cp.ss / cp.px.length; }
         for (const k of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, y > 0 ? i - W : -1, y < H - 1 ? i + W : -1]) {
-          if (k >= 0 && mask[k] && !lab[k] && hueDiff(hue[k], mh) < DET.hueTol && Math.abs(sat[k] - ms) < DET.satTol &&
-              hueDiff(hue[k], hue[i]) < DET.hueTol && Math.abs(sat[k] - sat[i]) < 0.15) { lab[k] = id; stack[sp++] = k; }
+          if (k < 0 || !mask[k] || lab[k]) continue;
+          if (pale ? (rgbDist(k, i) < 28 && rgbDist(k, s0) < 70)
+                   : (hueDiff(hue[k], mh) < DET.hueTol && Math.abs(sat[k] - ms) < DET.satTol &&
+                      hueDiff(hue[k], hue[i]) < DET.hueTol && Math.abs(sat[k] - sat[i]) < 0.15)) { lab[k] = id; stack[sp++] = k; }
         }
       }
       const area = cp.px.length;
       if (area < minA || area > maxA) continue;
+      if (pale) {                                                                      // Farbe blasser Zettel aus dem Mittelwert
+        let r = 0, g = 0, b = 0; for (const i of cp.px) { r += px[i * 4]; g += px[i * 4 + 1]; b += px[i * 4 + 2]; }
+        r /= area; g /= area; b /= area; const mx = Math.max(r, g, b), mn = Math.min(r, g, b), ch = mx - mn || 1;
+        let h = mx === r ? ((g - b) / ch) % 6 : mx === g ? (b - r) / ch + 2 : (r - g) / ch + 4; h *= 60; if (h < 0) h += 360;
+        const hr = h * Math.PI / 180; cp.cs = Math.cos(hr) * area; cp.sn = Math.sin(hr) * area; cp.ss = (mx - mn) / (mx || 1) * area; cp.vs = mx / 255 * area;
+      }
       if (cp.ss / area > 0.85 && cp.vs / area < 0.62) continue;                       // Holz, Kork, dunkle Flächen
       const sides = (bl > 3) + (br > 3) + (bt > 3) + (bb > 3);                         // Wand, Rahmen im Bildeck
       if (sides >= 2 || (sides === 1 && area < 4 * minA)) continue;
@@ -1281,18 +1342,61 @@ function detect(img) {
   const cut = new Uint8Array(N), plain = new Uint8Array(N);
   for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
     const i = y * W + x;
+    if (boards && (boards.mask[i] || sat[i] < 0.3)) continue;                       // blasse Töne übernimmt der eigene Durchgang
     if (!(cand[i] && cand[i - 1] && cand[i + 1] && cand[i - W] && cand[i + W])) continue;
     plain[i] = 1;
     if (Math.abs(gx[i]) + Math.abs(gy[i]) < DET.grad) cut[i] = 1;
   }
+  // Blasse Zettel (kaum Farbe): alles Helle auf der Pinnwand, das nicht Wandfarbe ist
+  const pale = new Uint8Array(N), palePlain = new Uint8Array(N);
+  if (boards) {
+    const bm = boards.mask, minL = Math.max(80, boards.lum + 45);
+    for (let y = 2; y < H - 2; y++) for (let x = 2; x < W - 2; x++) {
+      const i = y * W + x;
+      if (bm[i] || bm[i - 1] || bm[i + 1] || bm[i - W] || bm[i + W] || lum[i] < minL) continue;
+      if (!onBoard(x, y, 0.97)) continue;
+      palePlain[i] = 1;
+      if (Math.abs(gx[i]) + Math.abs(gy[i]) < DET.paleGrad) pale[i] = 1;
+    }
+  }
   const rects = segment(cut, true);
   const a1 = rects.map(r => r.area).sort((a, b) => a - b), med1 = a1[Math.floor(a1.length / 2)] || 0;
-  for (const b of segment(plain, false)) {
-    const hits = rects.filter(a => overlap(a, b) > 0.25 || overlap(b, a) > 0.25);
-    if (!hits.length) rects.push(b);                                                 // neu gefunden
-    else if (hits.every(h => overlap(h, b) > 0.8) && b.area < 1.4 * med1 && b.area > Math.max(...hits.map(h => h.area))) {
-      for (const h of hits) rects.splice(rects.indexOf(h), 1);                        // Bruchstücke durch ganzen Zettel ersetzen
-      rects.push(b);
+  const mergeIn = (into, extra, med, mask) => {
+    for (const b of extra) {
+      const hits = into.filter(a => overlap(a, b) > 0.25 || overlap(b, a) > 0.25);
+      if (!hits.length) into.push(b);                                                // neu gefunden
+      else if (hits.every(h => overlap(h, b) > 0.8) && b.area < 1.4 * med && b.area > Math.max(...hits.map(h => h.area)) &&
+               !(hits.length > 1 && (findSeam(b, gx, gy, W, H) || findStep(b, mask, W, H)))) {   // zwei echte Zettel nebeneinander nicht verschmelzen
+        for (const h of hits) into.splice(into.indexOf(h), 1);                        // Bruchstücke durch ganzen Zettel ersetzen
+        into.push(b);
+      }
+    }
+  };
+  mergeIn(rects, segment(plain, false), med1, plain);
+  if (boards) {
+    const pr = segment(pale, true, true);
+    const ap = pr.map(r => r.area).sort((a, b) => a - b), med2 = ap[Math.floor(ap.length / 2)] || med1;
+    mergeIn(pr, segment(palePlain, false, true), med2, palePlain);
+    for (const b of pr) if (!rects.some(a => overlap(a, b) > 0.25 || overlap(b, a) > 0.25)) rects.push(b);
+    // Nur was auf einer Pinnwand hängt (nicht Wand, Holzverkleidung, Schilder daneben);
+    // schmale Streifen direkt am Wandrand sind Rahmen
+    // Umgebung eines Zettels: wie viel davon sieht nach Pinnwand aus (auch eine zweite, anders beleuchtete Wand)?
+    const ringBoard = r => {
+      const c = Math.cos(r.a), sn = Math.sin(r.a); let hit = 0, n = 0;
+      for (let t = 0; t < 1; t += 0.02) for (const side of [0, 1, 2, 3]) {
+        const u = side < 2 ? (t - 0.5) * 1.25 : (side === 2 ? -0.62 : 0.62), v = side < 2 ? (side === 0 ? -0.62 : 0.62) : (t - 0.5) * 1.25;
+        const x = Math.round(r.cx + c * u * r.w - sn * v * r.h), y = Math.round(r.cy + sn * u * r.w + c * v * r.h);
+        if (x < 0 || y < 0 || x >= W || y >= H) continue;
+        const j = (y * W + x) * 4, sm = px[j] + px[j + 1] + px[j + 2] + 1; n++;
+        if (Math.hypot(px[j] / sm - boards.cr, px[j + 1] / sm - boards.cg) < 0.1) hit++;
+      }
+      return n ? hit / n : 0;
+    };
+    const arB = rects.map(r => r.area).sort((a, b) => a - b), mB = arB[Math.floor(arB.length / 2)] || 0;
+    for (const r of rects.slice()) {
+      const long = Math.max(r.w / r.h, r.h / r.w), edge = !onBoard(r.cx, r.cy, 0.94);
+      const ok = onBoard(r.cx, r.cy, 1.03) ? !(edge && (long > 2.5 || r.area < 0.4 * mB)) : ringBoard(r) > 0.35;
+      if (!ok) rects.splice(rects.indexOf(r), 1);
     }
   }
   // Rahmen, Halterungen u. Ä.: deutlich blasser als die übrigen Zettel derselben Farbe
@@ -1301,6 +1405,28 @@ function detect(img) {
     const ms = g.map(r => r.sat).sort((a, b) => a - b)[Math.floor(g.length / 2)];
     const mv = g.map(r => r.val).sort((a, b) => a - b)[Math.floor(g.length / 2)];
     for (const r of g) if (r.sat < ms - 0.22 || (ms - r.sat) + (mv - r.val) > 0.3) rects.splice(rects.indexOf(r), 1);
+  }
+  // Überlappende Rechtecke aufräumen: kleine Bruchstücke entfernen; liegt ein echter Zettel am Ende eines
+  // größeren Rechtecks, wurde der größere mit ihm verschmolzen – dann den größeren dort abschneiden
+  {
+    const ar = rects.map(r => r.area).sort((a, b) => a - b), m0 = ar[Math.floor(ar.length / 2)] || 0;
+    for (const B of rects.slice().sort((a, b) => a.area - b.area)) {
+      if (!rects.includes(B)) continue;
+      const A = rects.filter(o => o !== B && o.area > 1.3 * B.area && overlap(B, o) > 0.3).sort((a, b) => b.area - a.area)[0];
+      if (!A) continue;
+      if (B.area < 0.5 * m0) { rects.splice(rects.indexOf(B), 1); continue; }
+      const c = Math.cos(A.a), sn = Math.sin(A.a), dx = B.cx - A.cx, dy = B.cy - A.cy;
+      const off = [dx * c + dy * sn, -dx * sn + dy * c], len = [A.w, A.h], half = [B.w / 2, B.h / 2];
+      const ax = Math.abs(off[0]) / len[0] > Math.abs(off[1]) / len[1] ? 0 : 1;
+      if (Math.abs(off[ax]) / len[ax] < 0.18) { rects.splice(rects.indexOf(B), 1); continue; }
+      const sg = Math.sign(off[ax]), newLen = len[ax] / 2 + sg * off[ax] - half[ax];
+      if (newLen < 0.3 * len[ax] || newLen > 0.95 * len[ax]) continue;
+      const mid = (-sg * len[ax] / 2 + (off[ax] - sg * half[ax])) / 2;
+      const ex = ax ? -sn : c, ey = ax ? c : sn;
+      A.cx += ex * mid; A.cy += ey * mid;
+      if (ax) A.h = newLen; else A.w = newLen;
+      A.area = A.w * A.h;
+    }
   }
   // Auffällig große Rechtecke an einer durchgehenden Kante teilen (bündig übereinanderliegende Zettel)
   const areas = rects.map(r => r.area).sort((a, b) => a - b), med = areas[Math.floor(areas.length / 2)] || 0;
@@ -1355,17 +1481,78 @@ function openCapture(img, boxes) {
 function drawCapBoxes() {
   const W0 = cap.img.naturalWidth, H0 = cap.img.naturalHeight, on = cap.boxes.filter(b => b.on).length;
   $('#capBoxes').innerHTML = cap.boxes.map((b, i) =>
-    `<button class="box${b.on ? '' : ' off'}" data-i="${i}" aria-pressed="${b.on}" aria-label="Zettel ${i + 1} ${b.on ? 'übernehmen' : 'auslassen'}" style="left:${b.x / W0 * 100}%;top:${b.y / H0 * 100}%;width:${b.w / W0 * 100}%;height:${b.h / H0 * 100}%;transform:rotate(${(b.a || 0) * 180 / Math.PI}deg)"><b>${i + 1}</b></button>`).join('');
+    `<button class="box${b.on ? '' : ' off'}${b.manual ? ' manual' : ''}" data-i="${i}" aria-pressed="${b.on}" aria-label="Zettel ${i + 1} ${b.on ? 'übernehmen' : 'auslassen'}" style="left:${b.x / W0 * 100}%;top:${b.y / H0 * 100}%;width:${b.w / W0 * 100}%;height:${b.h / H0 * 100}%;transform:rotate(${(b.a || 0) * 180 / Math.PI}deg)"><b>${i + 1}</b></button>`).join('');
   if (cap.boxes.length) {
-    $('#capInfo').textContent = `${cap.boxes.length} Zettel gefunden. Tippe auf einen Rahmen, um ihn auszulassen.`;
+    $('#capInfo').textContent = `${cap.boxes.filter(b => !b.manual).length} Zettel gefunden. Tippe auf einen Rahmen, um ihn auszulassen. Fehlt ein Zettel oder sitzt ein Rahmen falsch, zieh mit dem Finger einen neuen Rahmen auf.`;
     $('#capOk').textContent = on === 1 ? '1 Zettel übernehmen' : `${on} Zettel übernehmen`;
     $('#capOk').disabled = on === 0;
   } else {
-    $('#capInfo').textContent = 'Keine Zettel erkannt. Am besten klappt es mit kräftigen Farben auf hellem, ruhigem Untergrund und gerader Aufnahme.';
+    $('#capInfo').textContent = 'Keine Zettel erkannt. Zieh mit dem Finger Rahmen um die Zettel – oder übernimm das ganze Foto.';
     $('#capOk').textContent = 'Ganzes Foto übernehmen'; $('#capOk').disabled = false;
   }
 }
-$('#capBoxes').onclick = e => { const b = e.target.closest('.box'); if (!b) return; const x = cap.boxes[+b.dataset.i]; x.on = !x.on; drawCapBoxes(); };
+/* Vorschau: Rahmen antippen = an/aus; mit dem Finger ziehen = eigenen Rahmen zeichnen */
+let capDraw = null;
+const capWrap = $('#capWrap');
+function capColor(img, x, y, w, h) {
+  try {
+    const c = document.createElement('canvas'); c.width = c.height = 8;
+    const g = c.getContext('2d'); g.drawImage(img, x + w * 0.2, y + h * 0.2, w * 0.6, h * 0.6, 0, 0, 8, 8);
+    const d = g.getImageData(0, 0, 8, 8).data; let r = 0, gg = 0, b = 0;
+    for (let i = 0; i < d.length; i += 4) { r += d[i]; gg += d[i + 1]; b += d[i + 2]; }
+    r /= 64; gg /= 64; b /= 64;
+    const mx = Math.max(r, gg, b), mn = Math.min(r, gg, b), ch = mx - mn;
+    if (!mx || ch / mx < 0.15) return lastColor;
+    let h2 = mx === r ? ((gg - b) / ch) % 6 : mx === gg ? (b - r) / ch + 2 : (r - gg) / ch + 4; h2 *= 60; if (h2 < 0) h2 += 360;
+    return PALETTE.reduce((best, p) => hueDiff(p.hue, h2) < hueDiff(best.hue, h2) ? p : best, PALETTE[0]).id;
+  } catch (e) { return lastColor; }
+}
+function coveredBy(b, n) {                // Anteil von b (gedreht), der im neuen, geraden Rahmen n liegt
+  const c = Math.cos(b.a || 0), s = Math.sin(b.a || 0); let hit = 0, k = 0;
+  for (let u = -0.45; u <= 0.45; u += 0.1) for (let v = -0.45; v <= 0.45; v += 0.1) {
+    k++; const x = b.cx + c * u * b.w - s * v * b.h, y = b.cy + s * u * b.w + c * v * b.h;
+    if (x >= n.x && x <= n.x + n.w && y >= n.y && y <= n.y + n.h) hit++;
+  }
+  return hit / k;
+}
+capWrap.addEventListener('pointerdown', e => {
+  if (!cap || e.button > 0) return;
+  e.preventDefault();
+  const r = $('#capImg').getBoundingClientRect(), box = e.target.closest('.box');
+  capDraw = {r, x0: e.clientX, y0: e.clientY, box: box ? +box.dataset.i : -1, el: null};
+  try { capWrap.setPointerCapture(e.pointerId); } catch (_) {}
+});
+capWrap.addEventListener('pointermove', e => {
+  if (!capDraw) return;
+  const d = capDraw, x1 = clamp(e.clientX, d.r.left, d.r.right), y1 = clamp(e.clientY, d.r.top, d.r.bottom);
+  if (!d.el && Math.hypot(x1 - d.x0, y1 - d.y0) < 10) return;
+  if (!d.el) { d.el = document.createElement('div'); d.el.className = 'box drawing'; $('#capBoxes').appendChild(d.el); }
+  d.x1 = x1; d.y1 = y1;
+  Object.assign(d.el.style, {left: (Math.min(d.x0, x1) - d.r.left) / d.r.width * 100 + '%', top: (Math.min(d.y0, y1) - d.r.top) / d.r.height * 100 + '%',
+    width: Math.abs(x1 - d.x0) / d.r.width * 100 + '%', height: Math.abs(y1 - d.y0) / d.r.height * 100 + '%'});
+});
+function capEnd(e) {
+  if (!capDraw) return;
+  const d = capDraw; capDraw = null;
+  if (!d.el) {                                                    // nur getippt
+    if (e.type === 'pointerup' && d.box >= 0) {
+      const b = cap.boxes[d.box];
+      if (b.manual) cap.boxes.splice(d.box, 1); else b.on = !b.on;
+      drawCapBoxes();
+    }
+    return;
+  }
+  d.el.remove();
+  if (Math.abs(d.x1 - d.x0) < 14 || Math.abs(d.y1 - d.y0) < 14) return;
+  const W0 = cap.img.naturalWidth, H0 = cap.img.naturalHeight, fx = W0 / d.r.width, fy = H0 / d.r.height;
+  const x = (Math.min(d.x0, d.x1) - d.r.left) * fx, y = (Math.min(d.y0, d.y1) - d.r.top) * fy;
+  const w = Math.abs(d.x1 - d.x0) * fx, h = Math.abs(d.y1 - d.y0) * fy;
+  const nb = {x, y, w, h, cx: x + w / 2, cy: y + h / 2, a: 0, c: capColor(cap.img, x, y, w, h), on: true, manual: true};
+  for (const b of cap.boxes) if (b.on && !b.manual && coveredBy(b, nb) > 0.5) b.on = false;   // ersetzte Rahmen ausschalten
+  cap.boxes.push(nb); drawCapBoxes();
+}
+capWrap.addEventListener('pointerup', capEnd);
+capWrap.addEventListener('pointercancel', capEnd);
 $('#capCancel').onclick = () => { $('#capture').hidden = true; URL.revokeObjectURL(cap.img.src); cap = null; };
 $('#capOk').onclick = async () => {
   const img = cap.img, ocr = ocrOK && $('#ocrToggle').checked && cap.boxes.length;
