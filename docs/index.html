@@ -339,7 +339,7 @@ const boardEl = $('#board'), world = $('#world');
 
 /* ---------- data ---------- */
 /* ---------- Anleitungs-Board ---------- */
-const GUIDE_V = 3;   // erhöhen, wenn sich die Anleitung ändert: bestehende Installationen bekommen sie dann neu
+const GUIDE_V = 4;   // erhöhen, wenn sich die Anleitung ändert: bestehende Installationen bekommen sie dann neu
 function guideNotes() {
   const N = (x, y, c, t, o = {}) => ({id: uid(), x, y, c, t, ink: o.ink || [], ...(o.w ? {w: o.w} : {}), ...(o.h ? {h: o.h} : {})});
   const H = (i, c, t) => N(i * 230, 170, c, t, {w: 200, h: 90});           // Spaltenüberschrift
@@ -392,6 +392,7 @@ function guideNotes() {
       '„Erfassen“: echte Post-its fotografieren',
       'Jeder Zettel wird einzeln übernommen',
       'Rechteckige und schräge Zettel werden erkannt und gerade ausgeschnitten',
+      'Auch überlappende oder aneinanderstoßende Zettel werden getrennt',
       'In der Vorschau einen Rahmen antippen, um ihn auszulassen',
       'Tipp: kräftige Farben auf hellem, ruhigem Untergrund',
     ]),
@@ -1036,8 +1037,10 @@ $('#newBoard').onclick = () => {
 
 /* ---------- capture: find sticky notes in a photo ---------- */
 function hueDiff(a, b) { const d = Math.abs(a - b) % 360; return Math.min(d, 360 - d); }
+/* DETECT-HELPERS */
+const DET = {maxSide: 1000, grad: 140, hueTol: 10, satTol: 0.28, fill: 0.9, minA: 0.0008, seamT: 50, seamFrac: 0.45};
+/* Kleinstes umschließendes Rechteck über Randpunkte (x,y,x,y,…); Winkel −45° … +45° */
 function minRect(pts) {
-  // kleinstes umschließendes Rechteck über die Randpunkte; Winkel −45° … +45°
   let best = null;
   const test = a => {
     const c = Math.cos(a), s = Math.sin(a);
@@ -1056,66 +1059,248 @@ function minRect(pts) {
   const uc = (u0 + u1) / 2, vc = (v0 + v1) / 2;
   return {a, cx: uc * c - vc * s, cy: uc * s + vc * c, w: u1 - u0 + 3, h: v1 - v0 + 3};
 }
+/* Region (Liste von Pixelindizes) → Löcher füllen (zeilenweise), Rand, Rechteck, Füllgrad */
+function regionShape(px, W) {
+  const rows = new Map();
+  for (const i of px) { const x = i % W, y = (i / W) | 0, v = rows.get(y); if (v) { if (x < v[0]) v[0] = x; if (x > v[1]) v[1] = x; } else rows.set(y, [x, x]); }
+  const edge = [];
+  let filled = 0;
+  for (const [y, v] of rows) { filled += v[1] - v[0] + 1; edge.push(v[0], y, v[1], y); }
+  // obere/untere Kante je Spalte ergänzen
+  const cols = new Map();
+  for (const i of px) { const x = i % W, y = (i / W) | 0, v = cols.get(x); if (v) { if (y < v[0]) v[0] = y; if (y > v[1]) v[1] = y; } else cols.set(x, [y, y]); }
+  for (const [x, v] of cols) edge.push(x, v[0], x, v[1]);
+  const r = minRect(edge);
+  return {r, filled, fill: filled / (r.w * r.h), rows};
+}
+/* Gefüllte Region → Abstandskarte → mehrere Zentren? → Wasserscheide (für überlappende, versetzte Zettel) */
+function splitByDistance(px, W) {
+  let x0 = Infinity, y0 = Infinity, x1 = -1, y1 = -1;
+  for (const i of px) { const x = i % W, y = (i / W) | 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const bw = x1 - x0 + 3, bh = y1 - y0 + 3, n = bw * bh, M = new Uint8Array(n);
+  const rows = new Map();
+  for (const i of px) { const x = i % W, y = (i / W) | 0, v = rows.get(y); if (v) { if (x < v[0]) v[0] = x; if (x > v[1]) v[1] = x; } else rows.set(y, [x, x]); }
+  for (const [y, v] of rows) for (let x = v[0]; x <= v[1]; x++) M[(y - y0 + 1) * bw + (x - x0 + 1)] = 1;
+  // Chamfer-Abstand (3-4)
+  const D = new Float32Array(n);
+  for (let k = 0; k < n; k++) D[k] = M[k] ? 1e9 : 0;
+  for (let y = 1; y < bh - 1; y++) for (let x = 1; x < bw - 1; x++) { const k = y * bw + x; if (!M[k]) continue;
+    D[k] = Math.min(D[k], D[k - 1] + 3, D[k - bw] + 3, D[k - bw - 1] + 4, D[k - bw + 1] + 4); }
+  for (let y = bh - 2; y > 0; y--) for (let x = bw - 2; x > 0; x--) { const k = y * bw + x; if (!M[k]) continue;
+    D[k] = Math.min(D[k], D[k + 1] + 3, D[k + bw] + 3, D[k + bw + 1] + 4, D[k + bw - 1] + 4); }
+  let dmax = 0; for (let k = 0; k < n; k++) if (D[k] > dmax) dmax = D[k];
+  // Zentren: lokale Maxima ≥ 55 % des Maximums, Mindestabstand ≈ 0,9 · Radius
+  const cands = [];
+  for (let y = 2; y < bh - 2; y++) for (let x = 2; x < bw - 2; x++) {
+    const k = y * bw + x, d = D[k]; if (d < dmax * 0.55) continue;
+    let isMax = true;
+    for (let dy = -2; dy <= 2 && isMax; dy++) for (let dx = -2; dx <= 2; dx++) if (D[k + dy * bw + dx] > d) { isMax = false; break; }
+    if (isMax) cands.push([d, x, y]);
+  }
+  cands.sort((a, b) => b[0] - a[0]);
+  const seeds = [];
+  for (const c of cands) {
+    const rad = c[0] / 3;
+    if (seeds.every(s => Math.hypot(s[1] - c[1], s[2] - c[2]) > 0.9 * Math.max(rad, s[0] / 3))) {
+      // nur echte Trennung: Verbindungslinie muss eine Einschnürung haben
+      if (seeds.length) {
+        const s = seeds[0]; let minD = Infinity;
+        for (let t = 0; t <= 1; t += 0.02) { const k = Math.round(s[2] + (c[2] - s[2]) * t) * bw + Math.round(s[1] + (c[1] - s[1]) * t); minD = Math.min(minD, D[k]); }
+        if (minD > 0.92 * Math.min(c[0], s[0])) continue;
+      }
+      seeds.push(c);
+    }
+    if (seeds.length >= 4) break;
+  }
+  if (seeds.length < 2) return null;
+  // Wasserscheide: von den Zentren aus, höchste Abstandswerte zuerst
+  const L = new Int8Array(n).fill(-1), buckets = [];
+  const push = (k, l) => { const b = Math.round(D[k]); (buckets[b] = buckets[b] || []).push(k); L[k] = l; };
+  seeds.forEach((s, l) => push(s[2] * bw + s[1], l));
+  for (let b = buckets.length - 1; b >= 0; b--) {
+    const q = buckets[b]; if (!q) continue;
+    while (q.length) {
+      const k = q.pop();
+      for (const nk of [k - 1, k + 1, k - bw, k + bw]) {
+        if (!M[nk] || L[nk] >= 0) continue;
+        L[nk] = L[k]; const nb = Math.min(b, Math.round(D[nk]));
+        (buckets[nb] = buckets[nb] || []).push(nk);
+        if (nb === b) q.push(nk);
+      }
+    }
+  }
+  const parts = seeds.map(() => []);
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) { const k = y * bw + x; if (L[k] >= 0) parts[L[k]].push((y + y0 - 1) * W + (x + x0 - 1)); }
+  return parts.filter(p => p.length > 30);
+}
+/* Durchgehende Kante quer durch ein Rechteck finden (gerade übereinanderliegende Zettel) */
+function findSeam(r, gx, gy, W, H) {
+  const c = Math.cos(r.a), s = Math.sin(r.a);
+  let best = null;
+  for (const axis of [0, 1]) {
+    const len = axis ? r.h : r.w, wid = axis ? r.w : r.h;
+    const ex = axis ? -s : c, ey = axis ? c : s;      // Richtung, entlang der geschnitten wird (Normale der Naht)
+    const fx = axis ? c : -s, fy = axis ? s : c;      // Richtung der Naht
+    for (let t = -len / 2 + 0.3 * wid; t <= len / 2 - 0.3 * wid; t += 1) {
+      const p1 = (t + len / 2) / len; if (p1 < 0.25 || p1 > 0.75) continue;
+      let total = 0, pos = 0, neg = 0, run = 0, bestRun = 0, sign = 0;
+      for (let u = -wid / 2 + 4; u <= wid / 2 - 4; u += 1) {
+        const x = Math.round(r.cx + ex * t + fx * u), y = Math.round(r.cy + ey * t + fy * u);
+        if (x < 1 || y < 1 || x >= W - 1 || y >= H - 1) continue;
+        // stärkster Helligkeitssprung quer zur Naht (±1 px), mit Vorzeichen
+        let g = 0;
+        for (const dt of [-1, 0, 1]) { const k = Math.round(y + ey * dt) * W + Math.round(x + ex * dt); const v = gx[k] * ex + gy[k] * ey; if (Math.abs(v) > Math.abs(g)) g = v; }
+        total++;
+        const sg = g > DET.seamT ? 1 : g < -DET.seamT ? -1 : 0;
+        if (sg > 0) pos++; else if (sg < 0) neg++;
+        if (sg !== 0 && (sg === sign || run === 0)) { run++; sign = sg; } else { run = sg ? 1 : 0; sign = sg; }
+        if (run > bestRun) bestRun = run;
+      }
+      // echte Naht: fast überall gleiche Richtung des Sprungs und ein langes durchgehendes Stück
+      const frac = total ? Math.max(pos, neg) / total : 0, cont = total ? bestRun / total : 0;
+      // beide Teile müssen selbst wie Zettel aussehen (nicht zu schmal)
+      const l1 = len / 2 + t, l2 = len / 2 - t, okShape = Math.max(wid / l1, l1 / wid) <= 2.2 && Math.max(wid / l2, l2 / wid) <= 2.2;
+      if (okShape && frac >= DET.seamFrac && cont >= 0.4 && (!best || frac > best.frac)) best = {frac, axis, t, len, wid, ex, ey};
+    }
+  }
+  if (!best) return null;
+  const {axis, t, len, ex, ey} = best;
+  const a1 = (len / 2 + t), a2 = (len / 2 - t);           // Längen der beiden Teile
+  const mk = (l, off) => ({a: r.a, cx: r.cx + ex * off, cy: r.cy + ey * off, w: axis ? r.w : l, h: axis ? l : r.h});
+  return [mk(a1, (t - len / 2) / 2), mk(a2, (t + len / 2) / 2)];
+}
+/* Breitensprung im Umriss finden (versetzt übereinanderliegende Zettel mit kaum sichtbarer Naht) */
+function findStep(r, mask, W, H) {
+  const c = Math.cos(r.a), s = Math.sin(r.a);
+  let best = null;
+  for (const axis of [0, 1]) {
+    const len = axis ? r.h : r.w, wid = axis ? r.w : r.h;
+    const ex = axis ? -s : c, ey = axis ? c : s, fx = axis ? c : -s, fy = axis ? s : c;
+    const prof = [];
+    for (let t = -len / 2; t <= len / 2; t += 1) {
+      let n = 0;
+      for (let u = -wid / 2; u <= wid / 2; u += 1) {
+        const x = Math.round(r.cx + ex * t + fx * u), y = Math.round(r.cy + ey * t + fy * u);
+        if (x >= 0 && y >= 0 && x < W && y < H && mask[y * W + x]) n++;
+      }
+      prof.push(n / wid);
+    }
+    const k = Math.max(4, Math.round(len * 0.08));
+    for (let i = Math.round(prof.length * 0.3); i < prof.length * 0.7; i++) {
+      let a = 0, b = 0;
+      for (let j = 1; j <= k; j++) { a += prof[i - j] || 0; b += prof[i + j] || 0; }
+      a /= k; b /= k;
+      const step = Math.abs(a - b);
+      const l1 = i, l2 = prof.length - i, okShape = Math.max(wid / l1, l1 / wid) <= 2.2 && Math.max(wid / l2, l2 / wid) <= 2.2;
+      if (okShape && step > 0.12 && (!best || step > best.step)) best = {step, axis, t: i - len / 2, len, ex, ey};
+    }
+  }
+  if (!best) return null;
+  const {axis, t, len, ex, ey} = best;
+  const mk = (l, off) => ({a: r.a, cx: r.cx + ex * off, cy: r.cy + ey * off, w: axis ? r.w : l, h: axis ? l : r.h});
+  return [mk(len / 2 + t, (t - len / 2) / 2), mk(len / 2 - t, (t + len / 2) / 2)];
+}
+/* END-DETECT-HELPERS */
 function detect(img) {
-  const W0 = img.naturalWidth, H0 = img.naturalHeight, sc = Math.min(1, 900 / Math.max(W0, H0));
+  const W0 = img.naturalWidth, H0 = img.naturalHeight, sc = Math.min(1, DET.maxSide / Math.max(W0, H0));
   const W = Math.max(1, Math.round(W0 * sc)), H = Math.max(1, Math.round(H0 * sc)), N = W * H;
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   const ctx = c.getContext('2d', {willReadFrequently: true}); ctx.drawImage(img, 0, 0, W, H);
   const px = ctx.getImageData(0, 0, W, H).data;
-  const hue = new Float32Array(N), cand = new Uint8Array(N);
+  const hue = new Float32Array(N), sat = new Float32Array(N), val = new Float32Array(N), lum = new Float32Array(N), cand = new Uint8Array(N);
   for (let i = 0, j = 0; i < N; i++, j += 4) {
     const r = px[j], g = px[j + 1], b = px[j + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b), ch = mx - mn;
-    if (ch > 36 && mx > 105 && ch / mx > 0.2) {
+    lum[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (ch > 30 && mx > 100 && ch / mx > 0.18) {
       let h = mx === r ? ((g - b) / ch) % 6 : mx === g ? (b - r) / ch + 2 : (r - g) / ch + 4;
-      h *= 60; if (h < 0) h += 360; hue[i] = h; cand[i] = 1;
+      h *= 60; if (h < 0) h += 360; hue[i] = h; sat[i] = ch / mx; val[i] = mx / 255; cand[i] = 1;
     }
   }
-  const m = new Uint8Array(N); // einmal erodieren, um dünne Brücken zwischen Nachbarzetteln zu trennen
+  // Helligkeitskanten (Sobel)
+  const gx = new Float32Array(N), gy = new Float32Array(N);
   for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
-    const i = y * W + x; if (cand[i] && cand[i - 1] && cand[i + 1] && cand[i - W] && cand[i + W]) m[i] = 1;
+    const i = y * W + x;
+    gx[i] = lum[i - W + 1] + 2 * lum[i + 1] + lum[i + W + 1] - lum[i - W - 1] - 2 * lum[i - 1] - lum[i + W - 1];
+    gy[i] = lum[i + W - 1] + 2 * lum[i + W] + lum[i + W + 1] - lum[i - W - 1] - 2 * lum[i - W] - lum[i - W + 1];
   }
-  const lab = new Int32Array(N), stack = new Int32Array(N), comps = [];
-  for (let s0 = 0; s0 < N; s0++) {
-    if (!m[s0] || lab[s0]) continue;
-    const id = comps.length + 1; let sp = 0; stack[sp++] = s0; lab[s0] = id;
-    const cp = {area: 0, cs: 0, sn: 0, edge: []};
-    while (sp) {
-      const i = stack[--sp], x = i % W, y = (i / W) | 0;
-      cp.area++;
-      const hr = hue[i] * Math.PI / 180; cp.cs += Math.cos(hr); cp.sn += Math.sin(hr);
-      const nb = [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, y > 0 ? i - W : -1, y < H - 1 ? i + W : -1];
-      let border = false;
-      for (const k of nb) {
-        if (k < 0 || !m[k]) { border = true; continue; }
-        if (!lab[k] && hueDiff(hue[k], hue[i]) < 22) { lab[k] = id; stack[sp++] = k; }
-        else if (lab[k] && lab[k] !== id) border = true;
+  const minA = Math.max(100, N * DET.minA), maxA = N * 0.25;
+  // Zusammenhängende Flächen gleicher Farbe → Rechtecke (überlappende, versetzte Zettel per Wasserscheide getrennt)
+  const lab = new Int32Array(N), stack = new Int32Array(N);
+  function segment(mask, split) {
+    lab.fill(0);
+    const rects = [];
+    let id = 0;
+    for (let s0 = 0; s0 < N; s0++) {
+      if (!mask[s0] || lab[s0]) continue;
+      id++; let sp = 0; stack[sp++] = s0; lab[s0] = id;
+      const cp = {px: [], cs: 0, sn: 0, ss: 0, vs: 0, sides: 0};
+      let mh = hue[s0], ms = sat[s0], bl = 0, br = 0, bt = 0, bb = 0;
+      while (sp) {
+        const i = stack[--sp], x = i % W, y = (i / W) | 0;
+        cp.px.push(i);
+        if (x <= 1) bl++; if (x >= W - 2) br++; if (y <= 1) bt++; if (y >= H - 2) bb++;
+        const hr = hue[i] * Math.PI / 180; cp.cs += Math.cos(hr); cp.sn += Math.sin(hr); cp.ss += sat[i]; cp.vs += val[i];
+        if ((cp.px.length & 63) === 1) { mh = Math.atan2(cp.sn, cp.cs) * 180 / Math.PI; if (mh < 0) mh += 360; ms = cp.ss / cp.px.length; }
+        for (const k of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, y > 0 ? i - W : -1, y < H - 1 ? i + W : -1]) {
+          if (k >= 0 && mask[k] && !lab[k] && hueDiff(hue[k], mh) < DET.hueTol && Math.abs(sat[k] - ms) < DET.satTol) { lab[k] = id; stack[sp++] = k; }
+        }
       }
-      if (border) cp.edge.push(x, y);
+      const area = cp.px.length;
+      if (area < minA || area > maxA) continue;
+      if (cp.ss / area > 0.85 && cp.vs / area < 0.62) continue;                       // Holz, Kork, dunkle Flächen
+      const sides = (bl > 3) + (br > 3) + (bt > 3) + (bb > 3);                         // Wand, Rahmen im Bildeck
+      if (sides >= 2 || (sides === 1 && area < 4 * minA)) continue;
+      let h = Math.atan2(cp.sn, cp.cs) * 180 / Math.PI; if (h < 0) h += 360;
+      const color = PALETTE.reduce((best, p) => hueDiff(p.hue, h) < hueDiff(best.hue, h) ? p : best, PALETTE[0]).id;
+      const shape = regionShape(cp.px, W);
+      let pieces = [{px: cp.px, shape}];
+      if (split && shape.fill < DET.fill) {
+        const parts = splitByDistance(cp.px, W);
+        if (parts) pieces = parts.map(p => ({px: p, shape: regionShape(p, W)}));
+      }
+      for (const p of pieces) {
+        const r = p.shape.r, long = Math.max(r.w / r.h, r.h / r.w);
+        if (p.shape.fill < 0.55 || p.px.length < minA * 0.6 || long > 6) continue;
+        rects.push({...r, color, area: r.w * r.h});
+      }
     }
-    comps.push(cp);
+    return rects;
   }
-  const minA = Math.max(120, N * 0.0012), out = [];
-  for (const cp of comps) {
-    if (cp.area < minA || cp.edge.length < 8) continue;
-    const r = minRect(cp.edge), fill = cp.area / (r.w * r.h), asp = r.w / r.h;
-    if (fill < 0.55) continue;
-    let h = Math.atan2(cp.sn, cp.cs) * 180 / Math.PI; if (h < 0) h += 360;
-    const color = PALETTE.reduce((best, p) => hueDiff(p.hue, h) < hueDiff(best.hue, h) ? p : best, PALETTE[0]).id;
-    // Rechteckige Zettel (z. B. 76 × 127 mm ≈ 1 : 1,67) bleiben ganz. Nur fast genau 2-, 3- oder 4-fach so lange
-    // Flächen werden als gleichfarbige, aneinanderstoßende Quadrate geteilt.
-    const long = Math.max(asp, 1 / asp), n = Math.round(long);
-    if (long > 4.6) continue;
-    const parts = (n >= 2 && n <= 4 && Math.abs(long - n) < 0.13 * n && fill > 0.72) ? n : 1;
-    const ca = Math.cos(r.a), sa = Math.sin(r.a), alongW = asp > 1;
-    for (let k = 0; k < parts; k++) {
-      const off = (k - (parts - 1) / 2) * (alongW ? r.w : r.h) / parts;
-      const cx = r.cx + (alongW ? ca : -sa) * off, cy = r.cy + (alongW ? sa : ca) * off;
-      const w = alongW ? r.w / parts : r.w, hh = alongW ? r.h : r.h / parts;
-      const box = {cx: cx / sc, cy: cy / sc, w: w / sc, h: hh / sc, a: r.a, c: color};
-      box.x = box.cx - box.w / 2; box.y = box.cy - box.h / 2;
-      out.push(box);
+  // Ecken eines gedrehten Rechtecks / Überlappung zweier Rechtecke (über Rasterpunkte genähert)
+  const inside = (r, x, y) => { const c = Math.cos(r.a), s = Math.sin(r.a), dx = x - r.cx, dy = y - r.cy;
+    return Math.abs(dx * c + dy * s) <= r.w / 2 && Math.abs(-dx * s + dy * c) <= r.h / 2; };
+  const overlap = (a, b) => {           // Anteil von a, der in b liegt
+    const c = Math.cos(a.a), s = Math.sin(a.a); let hit = 0, n = 0;
+    for (let u = -0.45; u <= 0.45; u += 0.1) for (let v = -0.45; v <= 0.45; v += 0.1) {
+      n++; if (inside(b, a.cx + c * u * a.w - s * v * a.h, a.cy + s * u * a.w + c * v * a.h)) hit++; }
+    return hit / n;
+  };
+  // Durchgang 1: starke Kanten trennen Zettel. Durchgang 2: nur Farbe – fängt kleine, eng beschriebene Zettel.
+  const cut = new Uint8Array(N), plain = new Uint8Array(N);
+  for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+    const i = y * W + x;
+    if (!(cand[i] && cand[i - 1] && cand[i + 1] && cand[i - W] && cand[i + W])) continue;
+    plain[i] = 1;
+    if (Math.abs(gx[i]) + Math.abs(gy[i]) < DET.grad) cut[i] = 1;
+  }
+  const rects = segment(cut, true);
+  const a1 = rects.map(r => r.area).sort((a, b) => a - b), med1 = a1[Math.floor(a1.length / 2)] || 0;
+  for (const b of segment(plain, false)) {
+    const hits = rects.filter(a => overlap(a, b) > 0.25 || overlap(b, a) > 0.25);
+    if (!hits.length) rects.push(b);                                                 // neu gefunden
+    else if (hits.every(h => overlap(h, b) > 0.8) && b.area < 1.4 * med1 && b.area > Math.max(...hits.map(h => h.area))) {
+      for (const h of hits) rects.splice(rects.indexOf(h), 1);                        // Bruchstücke durch ganzen Zettel ersetzen
+      rects.push(b);
     }
   }
+  // Auffällig große Rechtecke an einer durchgehenden Kante teilen (bündig übereinanderliegende Zettel)
+  const areas = rects.map(r => r.area).sort((a, b) => a - b), med = areas[Math.floor(areas.length / 2)] || 0;
+  const final = [];
+  for (const r of rects) {
+    const seam = r.area > 1.6 * med ? (findSeam(r, gx, gy, W, H) || findStep(r, plain, W, H)) : null;
+    if (seam) seam.forEach(q => final.push({...q, color: r.color})); else final.push(r);
+  }
+  const out = final.map(r => { const b = {cx: r.cx / sc, cy: r.cy / sc, w: r.w / sc, h: r.h / sc, a: r.a, c: r.color}; b.x = b.cx - b.w / 2; b.y = b.cy - b.h / 2; return b; });
   // Lesereihenfolge
   const avgH = out.reduce((s, b) => s + b.h, 0) / (out.length || 1), rows = [];
   for (const b of out.sort((a, b) => a.y - b.y)) { const r = rows.find(r => Math.abs(r.y - b.y) < avgH * 0.5); if (r) r.items.push(b); else rows.push({y: b.y, items: [b]}); }
